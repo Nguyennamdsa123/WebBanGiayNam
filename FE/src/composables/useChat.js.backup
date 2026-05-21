@@ -1,0 +1,1110 @@
+// composables/useChat.js
+import { ref, computed, onUnmounted } from 'vue';
+import axios from 'axios';
+
+const API_BASE = 'http://localhost:8080';
+const WS_URL = `${API_BASE}/ws/chat`;
+
+// Shared state across components
+const stompClient = ref(null);
+const isConnected = ref(false);
+const conversations = ref([]);
+const currentConversation = ref(null);
+const messages = ref([]);
+const typingUsers = ref({});
+const onlineUsers = ref({});
+const unreadCounts = ref({});
+const notifications = ref([]);
+const incomingCall = ref(null);
+
+// Video call state
+const localStream = ref(null);
+const remoteStream = ref(null);
+const peerConnection = ref(null);
+const isInCall = ref(false);
+const isMicOn = ref(true);
+const isCameraOn = ref(true);
+const callStartTime = ref(null);
+const callRemoteUserId = ref(null);
+const showStaffVideoModal = ref(false);
+const busyMessage = ref(null);
+
+// Audio context for notification sounds
+let notifAudioCtx = null;
+let ringtoneInterval = null;
+let ringtoneCtx = null;
+let isRinging = false;
+
+export function useChat() {
+    const currentUser = ref(null);
+    const isLoading = ref(false);
+    const messageLoading = ref(false);
+
+    // Get current user from localStorage
+    const loadCurrentUser = () => {
+        const userInfo = localStorage.getItem('user_info');
+        if (userInfo) {
+            try {
+                const parsed = JSON.parse(userInfo);
+                currentUser.value = {
+                    id: parsed.id,
+                    email: parsed.email,
+                    name: parsed.ten || parsed.hoTen || parsed.email?.split('@')[0] || 'User',
+                    role: mapRole(parsed.vaiTro)
+                };
+            } catch (e) {
+                console.error('Failed to parse user info:', e);
+            }
+        }
+        return currentUser.value;
+    };
+
+    const mapRole = (vaiTro) => {
+        switch (vaiTro) {
+            case 'ADMIN': return 'ADMIN';
+            case 'NHANVIEN': return 'STAFF';
+            case 'USER': return 'CUSTOMER';
+            default: return 'CUSTOMER';
+        }
+    };
+
+    // ==================== AUDIO NOTIFICATIONS ====================
+
+    const playNotifSound = () => {
+        try {
+            const ctx = new (window.AudioContext || window.webkitAudioContext)();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.frequency.value = 880;
+            osc.type = 'sine';
+            gain.gain.value = 0.15;
+            osc.start();
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+            osc.stop(ctx.currentTime + 0.3);
+        } catch (e) { /* ignore if audio not available */ }
+    };
+
+    const startRingtone = () => {
+        stopRingtone();
+        isRinging = true;
+        const playRing = () => {
+            // Guard: do NOT play if ringing was stopped
+            if (!isRinging) return;
+            try {
+                // Close previous context if still open
+                if (ringtoneCtx && ringtoneCtx.state !== 'closed') {
+                    try { ringtoneCtx.close(); } catch (_) {}
+                }
+                ringtoneCtx = new (window.AudioContext || window.webkitAudioContext)();
+                const osc1 = ringtoneCtx.createOscillator();
+                const osc2 = ringtoneCtx.createOscillator();
+                const gain = ringtoneCtx.createGain();
+                osc1.connect(gain);
+                osc2.connect(gain);
+                gain.connect(ringtoneCtx.destination);
+                osc1.frequency.value = 440;
+                osc2.frequency.value = 480;
+                osc1.type = 'sine';
+                osc2.type = 'sine';
+                gain.gain.value = 0.2;
+                osc1.start();
+                osc2.start();
+                gain.gain.exponentialRampToValueAtTime(0.001, ringtoneCtx.currentTime + 0.8);
+                osc1.stop(ringtoneCtx.currentTime + 0.8);
+                osc2.stop(ringtoneCtx.currentTime + 0.8);
+            } catch (e) { /* ignore */ }
+        };
+        playRing();
+        ringtoneInterval = setInterval(playRing, 2000);
+    };
+
+    const stopRingtone = () => {
+        // Set flag FIRST to prevent any in-flight interval callback from playing
+        isRinging = false;
+        if (ringtoneInterval) {
+            clearInterval(ringtoneInterval);
+            ringtoneInterval = null;
+        }
+        // Immediately close any playing audio context
+        if (ringtoneCtx) {
+            try {
+                if (ringtoneCtx.state !== 'closed') {
+                    ringtoneCtx.close();
+                }
+            } catch (_) {}
+            ringtoneCtx = null;
+        }
+    };
+
+    // ==================== WEBSOCKET CONNECTION ====================
+
+    const subscriptions = {};
+    let ws = null;
+    let heartbeatInterval = null;
+    let messageCounter = 0;
+
+    const stompSend = (destination, headers = {}, body = '') => {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        let frame = 'SEND\ndestination:' + destination + '\ncontent-type:application/json\n';
+        for (const [k, v] of Object.entries(headers)) {
+            frame += k + ':' + v + '\n';
+        }
+        frame += '\n' + body + '\0';
+        ws.send(frame);
+    };
+
+    const stompSubscribe = (destination, callback) => {
+        const id = 'sub-' + (messageCounter++);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send('SUBSCRIBE\nid:' + id + '\ndestination:' + destination + '\n\n\0');
+        }
+        subscriptions[id] = { destination, callback };
+        return {
+            id,
+            unsubscribe: () => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send('UNSUBSCRIBE\nid:' + id + '\n\n\0');
+                }
+                delete subscriptions[id];
+            }
+        };
+    };
+
+    const parseStompFrame = (data) => {
+        const nullIdx = data.indexOf('\0');
+        const raw = nullIdx >= 0 ? data.substring(0, nullIdx) : data;
+        const firstLF = raw.indexOf('\n');
+        if (firstLF < 0) return { command: raw.trim(), headers: {}, body: '' };
+        const command = raw.substring(0, firstLF).trim();
+        const rest = raw.substring(firstLF + 1);
+        const blankLine = rest.indexOf('\n\n');
+        let headerPart = '';
+        let body = '';
+        if (blankLine >= 0) {
+            headerPart = rest.substring(0, blankLine);
+            body = rest.substring(blankLine + 2);
+        } else {
+            headerPart = rest;
+        }
+        const headers = {};
+        headerPart.split('\n').forEach(line => {
+            const idx = line.indexOf(':');
+            if (idx > 0) headers[line.substring(0, idx).trim()] = line.substring(idx + 1).trim();
+        });
+        return { command, headers, body };
+    };
+
+    const connect = () => {
+        if (isConnected.value || !currentUser.value) return;
+
+        // Use SockJS-compatible URL for plain WebSocket
+        const sockjsUrl = WS_URL + '/websocket';
+        ws = new WebSocket(sockjsUrl);
+
+        ws.onopen = () => {
+            // Send STOMP CONNECT frame
+            ws.send('CONNECT\naccept-version:1.1,1.2\nheart-beat:10000,10000\n\n\0');
+        };
+
+        ws.onmessage = (event) => {
+            const data = typeof event.data === 'string' ? event.data : '';
+            if (!data || data === '\n') return; // heartbeat
+
+            const frame = parseStompFrame(data);
+
+            switch (frame.command) {
+                case 'CONNECTED':
+                    stompClient.value = { send: stompSend, subscribe: stompSubscribe, disconnect: () => ws?.close() };
+                    isConnected.value = true;
+                    console.log('✅ WebSocket STOMP connected');
+
+                    // Start heartbeat
+                    heartbeatInterval = setInterval(() => {
+                        if (ws && ws.readyState === WebSocket.OPEN) ws.send('\n');
+                    }, 10000);
+
+                    // Notify server about connection
+                    stompSend('/app/chat.connect', {}, JSON.stringify({
+                        userId: currentUser.value.id,
+                        role: currentUser.value.role,
+                        name: currentUser.value.name,
+                        email: currentUser.value.email
+                    }));
+
+                    // Subscribe to notifications
+                    stompSubscribe(`/queue/notifications/${currentUser.value.id}`, (message) => {
+                        handleNotification(JSON.parse(message.body));
+                    });
+
+                    // Subscribe to online status updates
+                    stompSubscribe('/topic/online-status', (message) => {
+                        const data = JSON.parse(message.body);
+                        onlineUsers.value[data.userId] = data.status;
+                    });
+
+                    // Subscribe to video call events
+                    stompSubscribe(`/queue/video-call/${currentUser.value.id}`, (message) => {
+                        handleVideoCallEvent(JSON.parse(message.body));
+                    });
+
+                    // Register chat user via REST
+                    registerChatUser();
+                    break;
+
+                case 'MESSAGE': {
+                    const subId = frame.headers['subscription'];
+                    const sub = subscriptions[subId];
+                    if (sub && sub.callback) {
+                        sub.callback({ body: frame.body });
+                    }
+                    break;
+                }
+
+                case 'ERROR':
+                    console.error('❌ STOMP error:', frame.body);
+                    break;
+            }
+        };
+
+        ws.onclose = () => {
+            isConnected.value = false;
+            stompClient.value = null;
+            clearInterval(heartbeatInterval);
+            console.log('🔌 WebSocket closed');
+
+            // Auto-reconnect after 5s
+            setTimeout(() => {
+                if (!isConnected.value && currentUser.value) connect();
+            }, 5000);
+        };
+
+        ws.onerror = (err) => {
+            console.error('❌ WebSocket error:', err);
+        };
+    };
+
+    const disconnect = () => {
+        if (ws) {
+            if (ws.readyState === WebSocket.OPEN && currentUser.value) {
+                stompSend('/app/chat.disconnect', {}, JSON.stringify({
+                    userId: currentUser.value.id
+                }));
+                ws.send('DISCONNECT\n\n\0');
+            }
+            ws.close();
+            ws = null;
+            stompClient.value = null;
+            isConnected.value = false;
+            clearInterval(heartbeatInterval);
+            console.log('🔌 WebSocket disconnected');
+        }
+    };
+
+    const registerChatUser = async () => {
+        try {
+            await axios.post(`${API_BASE}/api/chat/user/register`, null, {
+                params: {
+                    userId: currentUser.value.id,
+                    role: currentUser.value.role,
+                    name: currentUser.value.name,
+                    email: currentUser.value.email
+                }
+            });
+        } catch (e) {
+            console.error('Failed to register chat user:', e);
+        }
+    };
+
+    // ==================== CONVERSATIONS ====================
+
+    const loadConversations = async () => {
+        if (!currentUser.value) return;
+        isLoading.value = true;
+        try {
+            const res = await axios.get(`${API_BASE}/api/chat/conversations`, {
+                params: {
+                    userId: currentUser.value.id,
+                    role: currentUser.value.role
+                }
+            });
+            conversations.value = res.data.map(c => {
+                if (c.lastMessage) {
+                    try {
+                        const parsed = JSON.parse(c.lastMessage);
+                        if (parsed.callStatus) {
+                            c.lastMessage = parsed.callStatus === 'COMPLETED' ? '📞 Cuộc gọi video'
+                                : parsed.callStatus === 'MISSED' ? '📞 Cuộc gọi nhỡ'
+                                : '📞 Cuộc gọi bị từ chối';
+                        }
+                    } catch {}
+                }
+                return c;
+            });
+        } catch (e) {
+            console.error('Failed to load conversations:', e);
+        } finally {
+            isLoading.value = false;
+        }
+    };
+
+    const createConversation = async (staffId, staffName) => {
+        if (!currentUser.value) return null;
+        try {
+            const res = await axios.post(`${API_BASE}/api/chat/conversation/create`, {
+                customerId: currentUser.value.id,
+                staffId: staffId,
+                customerName: currentUser.value.name,
+                staffName: staffName
+            });
+            const conv = res.data;
+
+            // Add to list if not exists
+            if (!conversations.value.find(c => c.id === conv.id)) {
+                conversations.value.unshift(conv);
+            }
+
+            return conv;
+        } catch (e) {
+            console.error('Failed to create conversation:', e);
+            return null;
+        }
+    };
+
+    const selectConversation = async (conversation) => {
+        // Save old conversation ref BEFORE overwriting, so we unsubscribe correctly
+        const oldConv = currentConversation.value;
+        currentConversation.value = conversation;
+        messages.value = [];
+        typingUsers.value = {};
+
+        // Subscribe to conversation topic
+        if (stompClient.value && isConnected.value) {
+            // Unsubscribe from previous conversation
+            if (oldConv?._subscription) {
+                oldConv._subscription.unsubscribe();
+            }
+            if (oldConv?._typingSub) {
+                oldConv._typingSub.unsubscribe();
+            }
+            if (oldConv?._seenSub) {
+                oldConv._seenSub.unsubscribe();
+            }
+            if (oldConv?._reactionSub) {
+                oldConv._reactionSub.unsubscribe();
+            }
+
+            // Subscribe to new conversation
+            conversation._subscription = stompClient.value.subscribe(
+                `/topic/conversation/${conversation.id}`,
+                (message) => {
+                    const msg = JSON.parse(message.body);
+                    // Deduplicate: skip if message already exists
+                    if (messages.value.some(m => m.id === msg.id)) return;
+                    messages.value.push(msg);
+
+                    // Auto mark as seen if incoming message (not mine)
+                    if (msg.senderId !== currentUser.value?.id) {
+                        markAsSeen(conversation.id);
+                    }
+
+                    // Update conversation last message
+                    const conv = conversations.value.find(c => c.id === conversation.id);
+                    if (conv) {
+                        let preview = msg.content;
+                        if (msg.type === 'CALL') {
+                            try {
+                                const parsed = JSON.parse(msg.content);
+                                preview = parsed.callStatus === 'COMPLETED' ? '📞 Cuộc gọi video'
+                                    : parsed.callStatus === 'MISSED' ? '📞 Cuộc gọi nhỡ'
+                                    : '📞 Cuộc gọi bị từ chối';
+                            } catch {}
+                        }
+                        conv.lastMessage = preview;
+                        conv.lastMessageTime = msg.createdAt;
+                    }
+                }
+            );
+
+            conversation._typingSub = stompClient.value.subscribe(
+                `/topic/conversation/${conversation.id}/typing`,
+                (message) => {
+                    const event = JSON.parse(message.body);
+                    if (event.userId !== currentUser.value.id) {
+                        if (event.typing) {
+                            typingUsers.value[event.userId] = event.userName;
+                        } else {
+                            delete typingUsers.value[event.userId];
+                        }
+                    }
+                }
+            );
+
+            conversation._seenSub = stompClient.value.subscribe(
+                `/topic/conversation/${conversation.id}/seen`,
+                (message) => {
+                    const data = JSON.parse(message.body);
+                    // The person who marked as seen is data.userId
+                    // Update MY sent messages (where I am the sender) to SEEN
+                    if (data.userId !== currentUser.value?.id) {
+                        messages.value.forEach(msg => {
+                            if (msg.senderId === currentUser.value?.id && msg.status !== 'SEEN') {
+                                msg.status = 'SEEN';
+                            }
+                        });
+                    }
+                }
+            );
+
+            conversation._reactionSub = stompClient.value.subscribe(
+                `/topic/conversation/${conversation.id}/reaction`,
+                (message) => {
+                    const data = JSON.parse(message.body);
+                    const msg = messages.value.find(m => m.id === data.messageId);
+                    if (msg) {
+                        const oldReactions = msg.reactions ? [...msg.reactions] : [];
+                        msg.reactions = data.reactions;
+                        
+                        // Show notification for new reactions on my messages
+                        if (msg.senderId === currentUser.value?.id && data.reactions.length > oldReactions.length) {
+                            const newReaction = data.reactions.find(r => !oldReactions.some(o => o.userId === r.userId && o.reaction === r.reaction));
+                            if (newReaction) {
+                                const emoji = REACTION_EMOJI_MAP[newReaction.reaction] || '😊';
+                                playNotifSound();
+                                showBrowserNotification({ content: `${emoji} Có người bày tỏ cảm xúc về tin nhắn của bạn` });
+                            }
+                        }
+                    }
+                }
+            );
+        }
+
+        // Load messages
+        await loadMessages(conversation.id);
+
+        // Mark as seen and reset unread count locally
+        markAsSeen(conversation.id);
+        if (currentUser.value?.role === 'CUSTOMER') {
+            conversation.unreadCustomer = 0;
+        } else {
+            conversation.unreadStaff = 0;
+        }
+    };
+
+    // ==================== MESSAGES ====================
+
+    const loadMessages = async (conversationId, page = 0) => {
+        messageLoading.value = true;
+        try {
+            const res = await axios.get(`${API_BASE}/api/chat/messages`, {
+                params: { conversationId, page, size: 50 }
+            });
+            // Messages come in DESC order, reverse for display
+            const data = res.data.content || [];
+            messages.value = data.reverse();
+        } catch (e) {
+            console.error('Failed to load messages:', e);
+        } finally {
+            messageLoading.value = false;
+        }
+    };
+
+    const sendMessage = (content, type = 'TEXT', attachments = []) => {
+        if (!stompClient.value || !isConnected.value || !currentConversation.value) return;
+
+        const conv = currentConversation.value;
+        const receiverId = currentUser.value.role === 'CUSTOMER'
+            ? conv.staffId
+            : conv.customerId;
+
+        stompClient.value.send('/app/chat.sendMessage', {}, JSON.stringify({
+            conversationId: conv.id,
+            senderId: currentUser.value.id,
+            receiverId: receiverId,
+            senderRole: currentUser.value.role,
+            type: type,
+            content: content,
+            attachments: attachments
+        }));
+    };
+
+    const markAsSeen = (conversationId) => {
+        if (!stompClient.value || !isConnected.value) return;
+
+        stompClient.value.send('/app/chat.seen', {}, JSON.stringify({
+            conversationId: conversationId,
+            userId: currentUser.value.id
+        }));
+
+        // Also call REST API
+        axios.post(`${API_BASE}/api/chat/messages/seen`, null, {
+            params: { conversationId, userId: currentUser.value.id }
+        }).catch(() => {});
+    };
+
+    // ==================== TYPING ====================
+
+    let typingTimeout = null;
+    const sendTyping = (typing) => {
+        if (!stompClient.value || !isConnected.value || !currentConversation.value) return;
+
+        stompClient.value.send('/app/chat.typing', {}, JSON.stringify({
+            conversationId: currentConversation.value.id,
+            userId: currentUser.value.id,
+            userName: currentUser.value.name,
+            typing: typing
+        }));
+
+        // Auto-stop typing after 3s
+        if (typing) {
+            clearTimeout(typingTimeout);
+            typingTimeout = setTimeout(() => sendTyping(false), 3000);
+        }
+    };
+
+    // ==================== REACTIONS ====================
+
+    const addReaction = (messageId, reaction) => {
+        if (!stompClient.value || !isConnected.value) return;
+
+        stompClient.value.send('/app/chat.reaction', {}, JSON.stringify({
+            messageId: messageId,
+            userId: currentUser.value.id,
+            reaction: reaction
+        }));
+    };
+
+    // ==================== FILE UPLOAD ====================
+
+    const uploadFile = async (file) => {
+        if (!currentConversation.value) return null;
+
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('conversationId', currentConversation.value.id);
+
+        try {
+            const res = await axios.post(`${API_BASE}/api/chat/upload`, formData, {
+                headers: { 'Content-Type': 'multipart/form-data' }
+            });
+            return res.data;
+        } catch (e) {
+            console.error('Upload failed:', e);
+            return null;
+        }
+    };
+
+    // ==================== NOTIFICATIONS ====================
+
+    const REACTION_EMOJI_MAP = {
+        'LIKE': '👍', 'LOVE': '❤️', 'HAHA': '😂',
+        'WOW': '😮', 'SAD': '😢', 'ANGRY': '😡'
+    };
+
+    const handleNotification = async (notification) => {
+        notifications.value.unshift(notification);
+
+        // Play notification sound
+        playNotifSound();
+
+        // Handle REACTION notification
+        if (notification.type === 'REACTION') {
+            const emoji = REACTION_EMOJI_MAP[notification.reaction] || '😊';
+            showBrowserNotification({ content: `${emoji} Ai đó ${notification.content}` });
+            return;
+        }
+
+        // Handle NEW_CONVERSATION: fetch and add to conversation list
+        if (notification.type === 'NEW_CONVERSATION') {
+            if (notification.conversationId) {
+                const existing = conversations.value.find(c => c.id === notification.conversationId);
+                if (!existing) {
+                    try {
+                        const res = await axios.get(`${API_BASE}/api/chat/conversation/${notification.conversationId}`);
+                        if (res.data) {
+                            conversations.value.unshift(res.data);
+                        }
+                    } catch (e) {
+                        console.error('Failed to fetch new conversation:', e);
+                    }
+                }
+            }
+            showBrowserNotification({ content: `Cuộc trò chuyện mới từ ${notification.customerName || 'khách hàng'}` });
+            return;
+        }
+
+        if (notification.conversationId) {
+            // Update unread count on the conversation object in the list
+            let conv = conversations.value.find(c => c.id === notification.conversationId);
+
+            // If conversation not in local list, fetch it (first message from new customer)
+            if (!conv) {
+                try {
+                    const res = await axios.get(`${API_BASE}/api/chat/conversation/${notification.conversationId}`);
+                    if (res.data) {
+                        conversations.value.unshift(res.data);
+                        conv = res.data;
+                    }
+                } catch (e) {
+                    console.error('Failed to fetch conversation:', e);
+                }
+            }
+
+            if (conv) {
+                // Increment the correct unread counter based on current user role
+                if (currentUser.value?.role === 'CUSTOMER') {
+                    conv.unreadCustomer = (conv.unreadCustomer || 0) + 1;
+                } else {
+                    conv.unreadStaff = (conv.unreadStaff || 0) + 1;
+                }
+                // Update last message preview
+                if (notification.content) {
+                    // For CALL messages, show readable text instead of JSON
+                    let preview = notification.content;
+                    try {
+                        const parsed = JSON.parse(notification.content);
+                        if (parsed.callStatus) {
+                            preview = parsed.callStatus === 'COMPLETED' ? '📞 Cuộc gọi video'
+                                : parsed.callStatus === 'MISSED' ? '📞 Cuộc gọi nhỡ'
+                                : '📞 Cuộc gọi bị từ chối';
+                        }
+                    } catch {}
+                    conv.lastMessage = preview;
+                    conv.lastMessageTime = new Date().toISOString();
+                }
+                // Re-sort: move this conversation to top
+                const idx = conversations.value.indexOf(conv);
+                if (idx > 0) {
+                    conversations.value.splice(idx, 1);
+                    conversations.value.unshift(conv);
+                }
+            }
+
+            // If currently viewing this conversation, auto mark as seen
+            if (currentConversation.value?.id === notification.conversationId) {
+                markAsSeen(notification.conversationId);
+                return; // Don't show browser notification
+            }
+        }
+
+        // Show browser notification for messages in other conversations
+        showBrowserNotification(notification);
+    };
+
+    const showBrowserNotification = (notification) => {
+        if ('Notification' in window && Notification.permission === 'granted') {
+            new Notification('Tin nhắn mới', {
+                body: notification.content || 'Bạn có tin nhắn mới',
+                icon: '/favicon.ico'
+            });
+        }
+    };
+
+    const requestNotificationPermission = () => {
+        if ('Notification' in window && Notification.permission === 'default') {
+            Notification.requestPermission();
+        }
+    };
+
+    // ==================== VIDEO CALL (WebRTC) ====================
+
+    const ICE_SERVERS = {
+        iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' }
+        ]
+    };
+
+    const startVideoCall = async (receiverId) => {
+        if (!stompClient.value || !isConnected.value) return;
+
+        try {
+            localStream.value = await navigator.mediaDevices.getUserMedia({
+                video: true, audio: true
+            });
+
+            isInCall.value = true;
+            callRemoteUserId.value = receiverId;
+
+            // Create peer connection and offer
+            await createPeerConnection(receiverId);
+            const offer = await peerConnection.value.createOffer();
+            await peerConnection.value.setLocalDescription(offer);
+
+            stompClient.value.send('/app/chat.videoCall', {}, JSON.stringify({
+                conversationId: currentConversation.value?.id,
+                callerId: currentUser.value.id,
+                receiverId: receiverId,
+                callerName: currentUser.value.name,
+                type: 'CALL',
+                signal: offer
+            }));
+
+            // Play ringback tone while waiting for answer
+            startRingtone();
+        } catch (e) {
+            console.error('Failed to start video call:', e);
+        }
+    };
+
+    const acceptCall = async () => {
+        if (!incomingCall.value) return;
+        stopRingtone();
+
+        try {
+            localStream.value = await navigator.mediaDevices.getUserMedia({
+                video: true, audio: true
+            });
+
+            isInCall.value = true;
+            callStartTime.value = Date.now();
+            const callEvent = incomingCall.value;
+            callRemoteUserId.value = callEvent.callerId;
+            incomingCall.value = null;
+
+            // Create peer connection and set remote offer from caller
+            await createPeerConnection(callEvent.callerId);
+            if (callEvent.signal) {
+                await peerConnection.value.setRemoteDescription(
+                    new RTCSessionDescription(callEvent.signal)
+                );
+            }
+
+            // Create answer and send back to caller
+            const answer = await peerConnection.value.createAnswer();
+            await peerConnection.value.setLocalDescription(answer);
+
+            stompClient.value.send('/app/chat.videoCall', {}, JSON.stringify({
+                conversationId: callEvent.conversationId,
+                callerId: currentUser.value.id,
+                receiverId: callEvent.callerId,
+                callerName: currentUser.value.name,
+                type: 'ACCEPT',
+                signal: answer
+            }));
+        } catch (e) {
+            console.error('Failed to accept call:', e);
+        }
+    };
+
+    const rejectCall = () => {
+        if (!incomingCall.value) return;
+        stopRingtone();
+
+        const callEvent = incomingCall.value;
+
+        stompClient.value.send('/app/chat.videoCall', {}, JSON.stringify({
+            conversationId: callEvent.conversationId,
+            callerId: currentUser.value.id,
+            receiverId: callEvent.callerId,
+            type: 'REJECT'
+        }));
+
+        // Save rejected call message to chat stream
+        sendCallMessage(callEvent.conversationId, callEvent.callerId, 'REJECTED');
+
+        incomingCall.value = null;
+    };
+
+    const endCall = (skipSignal = false) => {
+        stopRingtone();
+
+        // Capture state before clearing
+        const convId = currentConversation.value?.id;
+        const remoteId = callRemoteUserId.value;
+        const startTime = callStartTime.value;
+
+        // Send END signal to remote user
+        if (!skipSignal && stompClient.value && isConnected.value && remoteId) {
+            stompClient.value.send('/app/chat.videoCall', {}, JSON.stringify({
+                conversationId: convId,
+                callerId: currentUser.value?.id,
+                receiverId: remoteId,
+                callerName: currentUser.value?.name,
+                type: 'END'
+            }));
+        }
+
+        // Save call message to chat stream (only the user who initiated end)
+        if (!skipSignal && convId) {
+            if (startTime) {
+                const duration = Math.round((Date.now() - startTime) / 1000);
+                sendCallMessage(convId, remoteId, 'COMPLETED', duration);
+            } else {
+                sendCallMessage(convId, remoteId, 'MISSED');
+            }
+        }
+
+        if (peerConnection.value) {
+            peerConnection.value.close();
+            peerConnection.value = null;
+        }
+
+        if (localStream.value) {
+            localStream.value.getTracks().forEach(track => track.stop());
+            localStream.value = null;
+        }
+
+        remoteStream.value = null;
+        isInCall.value = false;
+        isMicOn.value = true;
+        isCameraOn.value = true;
+        callStartTime.value = null;
+        callRemoteUserId.value = null;
+    };
+
+    const toggleMic = () => {
+        if (localStream.value) {
+            const audioTrack = localStream.value.getAudioTracks()[0];
+            if (audioTrack) {
+                audioTrack.enabled = !audioTrack.enabled;
+                isMicOn.value = audioTrack.enabled;
+            }
+        }
+    };
+
+    const toggleCamera = () => {
+        if (localStream.value) {
+            const videoTrack = localStream.value.getVideoTracks()[0];
+            if (videoTrack) {
+                videoTrack.enabled = !videoTrack.enabled;
+                isCameraOn.value = videoTrack.enabled;
+            }
+        }
+    };
+
+    const createPeerConnection = async (remoteUserId) => {
+        peerConnection.value = new RTCPeerConnection(ICE_SERVERS);
+
+        // Add local tracks
+        if (localStream.value) {
+            localStream.value.getTracks().forEach(track => {
+                peerConnection.value.addTrack(track, localStream.value);
+            });
+        }
+
+        // Handle incoming remote tracks
+        peerConnection.value.ontrack = (event) => {
+            remoteStream.value = event.streams[0];
+        };
+
+        // Handle ICE candidates
+        peerConnection.value.onicecandidate = (event) => {
+            if (event.candidate) {
+                stompClient.value.send('/app/chat.videoCall', {}, JSON.stringify({
+                    callerId: currentUser.value.id,
+                    receiverId: remoteUserId,
+                    type: 'ICE_CANDIDATE',
+                    signal: event.candidate
+                }));
+            }
+        };
+    };
+
+    const handleVideoCallEvent = async (event) => {
+        switch (event.type) {
+            case 'CALL':
+                // Safety: ignore if it's our own call event
+                if (event.callerId === currentUser.value?.id) return;
+
+                // Auto-reject with BUSY if already in a call
+                if (isInCall.value) {
+                    if (stompClient.value && isConnected.value) {
+                        stompClient.value.send('/app/chat.videoCall', {}, JSON.stringify({
+                            conversationId: event.conversationId,
+                            callerId: currentUser.value.id,
+                            receiverId: event.callerId,
+                            type: 'BUSY'
+                        }));
+                    }
+                    return;
+                }
+
+                incomingCall.value = event;
+                startRingtone();
+                break;
+
+            case 'ACCEPT':
+                // Caller receives answer from receiver - set remote description
+                stopRingtone();
+                callStartTime.value = Date.now();
+                if (peerConnection.value && event.signal) {
+                    await peerConnection.value.setRemoteDescription(
+                        new RTCSessionDescription(event.signal)
+                    );
+                }
+                break;
+
+            case 'ANSWER':
+                stopRingtone();
+                callStartTime.value = Date.now();
+                if (peerConnection.value && event.signal) {
+                    await peerConnection.value.setRemoteDescription(
+                        new RTCSessionDescription(event.signal)
+                    );
+                }
+                break;
+
+            case 'ICE_CANDIDATE':
+                if (peerConnection.value && event.signal) {
+                    await peerConnection.value.addIceCandidate(
+                        new RTCIceCandidate(event.signal)
+                    );
+                }
+                break;
+
+            case 'REJECT':
+                // The other party rejected our call
+                stopRingtone();
+                endCall(true); // skip sending END signal back
+                break;
+
+            case 'END':
+                // The other party ended the call
+                stopRingtone();
+                endCall(true); // skip sending END signal back
+                break;
+
+            case 'BUSY':
+                // The other party is already in a call
+                stopRingtone();
+                incomingCall.value = null;
+                busyMessage.value = 'Nhân viên đang bận, vui lòng thử lại sau.';
+                setTimeout(() => { busyMessage.value = null; }, 5000);
+                endCall(true);
+                break;
+        }
+    };
+
+    // ==================== CALL HISTORY ====================
+
+    // Send a CALL-type message that appears inline in the chat
+    const sendCallMessage = (conversationId, remoteUserId, callStatus, durationSeconds = null) => {
+        if (!stompClient.value || !isConnected.value || !conversationId) return;
+
+        const conv = conversations.value.find(c => c.id === conversationId);
+        let receiverId = remoteUserId;
+        if (conv) {
+            receiverId = currentUser.value.id === conv.customerId ? conv.staffId : conv.customerId;
+        }
+        if (!receiverId) return;
+
+        stompClient.value.send('/app/chat.sendMessage', {}, JSON.stringify({
+            conversationId,
+            senderId: currentUser.value.id,
+            receiverId,
+            senderRole: currentUser.value.role || 'CUSTOMER',
+            type: 'CALL',
+            content: JSON.stringify({ callStatus, durationSeconds }),
+            attachments: []
+        }));
+    };
+
+    const loadCallHistory = async (conversationId) => {
+        try {
+            const res = await axios.get(`${API_BASE}/api/chat/call-history`, {
+                params: { conversationId }
+            });
+            return res.data;
+        } catch (e) {
+            console.error('Failed to load call history:', e);
+            return [];
+        }
+    };
+
+    // ==================== ONLINE STAFF ====================
+
+    const getOnlineStaff = async () => {
+        try {
+            const res = await axios.get(`${API_BASE}/api/chat/staff/online`);
+            return res.data;
+        } catch (e) {
+            console.error('Failed to get online staff:', e);
+            return [];
+        }
+    };
+
+    const loadOnlineStatuses = async () => {
+        try {
+            const res = await axios.get(`${API_BASE}/api/chat/users/online`);
+            const data = res.data; // { userId: 'ONLINE', ... }
+            Object.entries(data).forEach(([userId, status]) => {
+                onlineUsers.value[parseInt(userId)] = status;
+            });
+        } catch (e) {
+            console.error('Failed to load online statuses:', e);
+        }
+    };
+
+    // Reset all shared state (used on account switch)
+    const resetChatState = () => {
+        conversations.value = [];
+        currentConversation.value = null;
+        messages.value = [];
+        typingUsers.value = {};
+        onlineUsers.value = {};
+        unreadCounts.value = {};
+        notifications.value = [];
+        incomingCall.value = null;
+        isConnected.value = false;
+        stompClient.value = null;
+    };
+
+    // Cleanup on unmount
+    onUnmounted(() => {
+        // Don't disconnect here - keep connection alive across components
+    });
+
+    return {
+        // State
+        currentUser,
+        isConnected,
+        isLoading,
+        messageLoading,
+        conversations,
+        currentConversation,
+        messages,
+        typingUsers,
+        onlineUsers,
+        unreadCounts,
+        notifications,
+
+        // Video call state
+        localStream,
+        remoteStream,
+        isInCall,
+        incomingCall,
+        isMicOn,
+        isCameraOn,
+        showStaffVideoModal,
+        busyMessage,
+
+        // Methods
+        loadCurrentUser,
+        connect,
+        disconnect,
+        loadConversations,
+        createConversation,
+        selectConversation,
+        loadMessages,
+        sendMessage,
+        markAsSeen,
+        sendTyping,
+        addReaction,
+        uploadFile,
+        requestNotificationPermission,
+        getOnlineStaff,
+        loadOnlineStatuses,
+        loadCallHistory,
+        resetChatState,
+
+        // Video call
+        startVideoCall,
+        acceptCall,
+        rejectCall,
+        endCall,
+        toggleMic,
+        toggleCamera
+    };
+}
